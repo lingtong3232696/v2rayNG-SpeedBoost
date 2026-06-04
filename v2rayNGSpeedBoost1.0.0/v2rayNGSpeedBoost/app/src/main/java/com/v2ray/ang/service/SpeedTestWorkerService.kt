@@ -29,12 +29,13 @@ import java.util.concurrent.atomic.AtomicInteger
  * Runs a batch of real download-speed tests independently.
  *
  * For each node:
- *  1. A lightweight v2ray config (no inbounds/routing/dns) with a single SOCKS5 inbound
- *     on a random local port is generated via [CoreConfigManager.getV2rayConfig4SpeedtestWithProxy].
- *  2. A fresh [libv2ray.CoreController] instance is started (independent of the running VPN service).
- *  3. OkHttp downloads [getSpeedTestUrl] through that SOCKS5 proxy for [getSpeedTestDurationSec]
+ *  1. Delay is measured with the same outbound-delay path used by batch real-ping tests.
+ *  2. A lightweight v2ray config with a single SOCKS5 inbound on a random local port
+ *     is generated via [CoreConfigManager.getV2rayConfig4SpeedtestWithProxy].
+ *  3. A fresh [libv2ray.CoreController] instance is started (independent of the running VPN service).
+ *  4. OkHttp downloads [getSpeedTestUrl] through that SOCKS5 proxy for [getSpeedTestDurationSec]
  *     seconds, measuring throughput.
- *  4. The temporary core instance is stopped and the result is emitted as [SpeedTestEvent.Result].
+ *  5. The temporary core instance is stopped and the result is emitted as [SpeedTestEvent.Result].
  *
  * Concurrency is bounded to [SettingsManager.getSpeedTestConcurrency] (default 3, max 5).
  */
@@ -94,6 +95,7 @@ class SpeedTestWorkerService(
 
     /**
      * Test one node:
+     *  - measures delay using the same path as real-ping
      *  - builds a config with a temporary SOCKS5 inbound
      *  - starts a fresh core instance
      *  - measures throughput via OkHttp
@@ -102,12 +104,13 @@ class SpeedTestWorkerService(
      * @return Download speed in Kbps, or -1 on any failure.
      */
     private fun testNodeSpeed(guid: String): SpeedTestResult {
-        val localPort = allocateFreePort() ?: return SpeedTestResult.failure()
+        val delayMillis = measureRealDelay(guid)
+        val localPort = allocateFreePort() ?: return SpeedTestResult(speedKbps = -1L, delayMillis = delayMillis)
 
         val configResult = CoreConfigManager.getV2rayConfig4SpeedtestWithProxy(context, guid, localPort)
         if (!configResult.status) {
             LogUtil.w(AppConfig.TAG, "SpeedTestWorker: config build failed for $guid: ${configResult.errorMessage}")
-            return SpeedTestResult.failure()
+            return SpeedTestResult(speedKbps = -1L, delayMillis = delayMillis)
         }
 
         // Each node gets its own CoreController — completely isolated from the running VPN service.
@@ -118,22 +121,36 @@ class SpeedTestWorkerService(
 
             if (!controller.isRunning) {
                 LogUtil.w(AppConfig.TAG, "SpeedTestWorker: core failed to start for $guid")
-                return SpeedTestResult.failure()
+                return SpeedTestResult(speedKbps = -1L, delayMillis = delayMillis)
             }
 
             // Give the core a moment to bind the SOCKS port before connecting.
             Thread.sleep(600L)
 
-            measureDownloadSpeed(localPort)
+            measureDownloadSpeed(localPort).copy(delayMillis = delayMillis)
         } catch (e: Exception) {
             LogUtil.e(AppConfig.TAG, "SpeedTestWorker: error testing $guid", e)
-            SpeedTestResult.failure()
+            SpeedTestResult(speedKbps = -1L, delayMillis = delayMillis)
         } finally {
             try {
                 controller.stopLoop()
             } catch (_: Exception) {
                 // ignore — best-effort cleanup
             }
+        }
+    }
+
+    private fun measureRealDelay(guid: String): Long {
+        val configResult = CoreConfigManager.getV2rayConfig4Speedtest(context, guid)
+        if (!configResult.status) {
+            LogUtil.w(AppConfig.TAG, "SpeedTestWorker: delay config build failed for $guid: ${configResult.errorMessage}")
+            return -1L
+        }
+        val delay = CoreNativeManager.measureOutboundDelay(configResult.content, SettingsManager.getDelayTestUrl())
+        return if (delay >= 0) {
+            delay
+        } else {
+            CoreNativeManager.measureOutboundDelay(configResult.content, SettingsManager.getDelayTestUrl(true))
         }
     }
 
@@ -164,11 +181,9 @@ class SpeedTestWorkerService(
         val startTime = System.currentTimeMillis()
         val deadline = startTime + durationMs
         val buf = Buffer()
-        var delayMillis = -1L
 
         return try {
             client.newCall(request).execute().use { response ->
-                delayMillis = System.currentTimeMillis() - startTime
                 if (!response.isSuccessful) {
                     LogUtil.w(AppConfig.TAG, "SpeedTestWorker: HTTP ${response.code} from $url")
                     return SpeedTestResult.failure()
@@ -190,7 +205,7 @@ class SpeedTestWorkerService(
             // Kbps = (bytes × 8) / elapsedMs  (ms → s cancels with 1000 for Kbps)
             SpeedTestResult(
                 speedKbps = (totalBytes * 8L) / elapsedMs,
-                delayMillis = delayMillis
+                delayMillis = -1L
             )
         } catch (e: Exception) {
             LogUtil.e(AppConfig.TAG, "SpeedTestWorker: download error", e)

@@ -40,6 +40,16 @@ object SettingsManager {
     @Volatile
     private var runtimeSocksPort: Int? = null
 
+    private val isHevTunLibraryAvailable: Boolean by lazy {
+        runCatching {
+            System.loadLibrary("hev-socks5-tunnel")
+            true
+        }.getOrElse { error ->
+            LogUtil.w(AppConfig.TAG, "Hev TUN native library is unavailable; falling back to xray-core TUN", error)
+            false
+        }
+    }
+
     fun initApp(context: Context) {
         ensureDefaultSettings()
         //ensureDefaultSubscription()
@@ -511,7 +521,7 @@ object SettingsManager {
      * @return True if HEV TUN is used, false otherwise.
      */
     fun isUsingHevTun(): Boolean {
-        return MmkvManager.decodeSettingsBool(AppConfig.PREF_USE_HEV_TUNNEL, true)
+        return MmkvManager.decodeSettingsBool(AppConfig.PREF_USE_HEV_TUNNEL, false) && isHevTunLibraryAvailable
     }
 
     /**

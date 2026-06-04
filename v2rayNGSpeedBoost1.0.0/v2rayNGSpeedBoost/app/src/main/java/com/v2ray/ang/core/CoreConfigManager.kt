@@ -49,9 +49,8 @@ object CoreConfigManager {
     }
 
     /**
-     * Build a lightweight configuration for latency testing.
-     *
-     * The core flow is reused, then non-essential sections are removed.
+     * Build a configuration for latency testing with the same network decisions
+     * as normal startup, while avoiding local inbound port binding conflicts.
      */
     fun getV2rayConfig4Speedtest(context: Context, guid: String): ConfigResult {
         try {
@@ -61,7 +60,7 @@ object CoreConfigManager {
                 return buildV2rayCustomConfig(configContext)
             }
             val v2rayConfig = buildUnifiedConfig(configContext)
-            postProcessForSpeedtest(v2rayConfig)
+            postProcessForDelayTest(v2rayConfig)
 
             return toConfigResult(configContext, v2rayConfig)
         } catch (e: Exception) {
@@ -91,7 +90,7 @@ object CoreConfigManager {
                 return buildV2rayCustomConfig(configContext)
             }
             val v2rayConfig = buildUnifiedConfig(configContext)
-            postProcessForSpeedtest(v2rayConfig)
+            postProcessForDownloadSpeedTest(v2rayConfig)
 
             // Inject a SOCKS5 inbound so the OkHttp client can proxy through this instance.
             v2rayConfig.inbounds.add(
@@ -433,9 +432,20 @@ object CoreConfigManager {
     }
 
     /**
-     * Trim runtime sections that are not needed for latency testing.
+     * Remove local inbounds to avoid port binding conflicts.
+     * Keep DNS, routing, mux, policy, and stats aligned with the normal running config
+     * so batch delay tests match the single-node "test delay" behavior.
      */
-    private fun postProcessForSpeedtest(v2rayConfig: V2rayConfig) {
+    private fun postProcessForDelayTest(v2rayConfig: V2rayConfig) {
+        v2rayConfig.log.loglevel = MmkvManager.decodeSettingsString(AppConfig.PREF_LOGLEVEL) ?: "warning"
+        v2rayConfig.inbounds.clear()
+    }
+
+    /**
+     * Build an isolated proxy-only config for download throughput tests.
+     * Routing and DNS are trimmed here to keep OkHttp traffic on the temporary SOCKS path.
+     */
+    private fun postProcessForDownloadSpeedTest(v2rayConfig: V2rayConfig) {
         v2rayConfig.log.loglevel = MmkvManager.decodeSettingsString(AppConfig.PREF_LOGLEVEL) ?: "warning"
         v2rayConfig.inbounds.clear()
         v2rayConfig.routing.rules.clear()
